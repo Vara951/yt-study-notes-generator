@@ -24,6 +24,8 @@ PDF_TEMPLATE = r"""<!DOCTYPE html>
   .recap-box li { margin-bottom: 6px; }
   h2 { font-size: 13.5pt; color: #0f172a; border-bottom: 1.5px solid #cbd5e1; padding-bottom: 4px; margin: 20px 0 8px 0; break-after: avoid; }
   p { margin: 0 0 8px 0; }
+  .lead { margin-top: 10px; break-after: avoid; }
+  .bridge { margin-top: 10px; color: #334155; font-style: italic; }
   table { width: 100%; border-collapse: collapse; margin: 10px 0 14px 0; font-size: 9.3pt; }
   thead { display: table-header-group; }
   th { background: #1e3a8a; color: #ffffff; text-align: left; padding: 7px 9px; border: 1px solid #1e3a8a; }
@@ -65,7 +67,19 @@ PDF_TEMPLATE = r"""<!DOCTYPE html>
     <h2>{{ loop.index }}. {{ sec.heading }}</h2>
     <p>{{ sec.intro }}</p>
 
+    {% if sec.key_points %}
+      <ul class="key-points">
+        {% for pt in sec.key_points %}
+          <li><strong>{{ pt.label }}:</strong> {{ pt.detail }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+    {% if sec.analogy %}
+      <div class="analogy-box"><strong>{{ sec.analogy.label }}:</strong> {{ sec.analogy.detail }}</div>
+    {% endif %}
+
     {% if sec.comparison_table %}
+      <p class="lead">{{ sec.table_intro or "The table below puts these side by side." }}</p>
       <table>
         <thead>
           <tr>
@@ -87,6 +101,7 @@ PDF_TEMPLATE = r"""<!DOCTYPE html>
     {% endif %}
 
     {% if sec.pipeline_flow %}
+      <p class="lead">{{ sec.flow_intro or "The steps below show how this happens, in order." }}</p>
       <div class="flow-container">
         <div class="flow-io">{{ sec.pipeline_flow.input_label }}</div>
         {% for step in sec.pipeline_flow.steps %}
@@ -105,24 +120,18 @@ PDF_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     {% endif %}
 
-    {% if sec.analogy %}
-      <div class="analogy-box"><strong>{{ sec.analogy.label }}:</strong> {{ sec.analogy.detail }}</div>
-    {% endif %}
-
     {% if sec.formula %}
+      <p class="lead">{{ sec.formula_intro or "This can be written as a formula:" }}</p>
       <div class="formula-box">{{ sec.formula }}</div>
     {% endif %}
 
     {% if sec.code_example %}
+      <p class="lead">{{ sec.code_intro or "Here is how it looks in code:" }}</p>
       <pre class="code-box"><code>{{ sec.code_example }}</code></pre>
     {% endif %}
 
-    {% if sec.key_points %}
-      <ul class="key-points">
-        {% for pt in sec.key_points %}
-          <li><strong>{{ pt.label }}:</strong> {{ pt.detail }}</li>
-        {% endfor %}
-      </ul>
+    {% if sec.bridge %}
+      <p class="bridge">{{ sec.bridge }}</p>
     {% endif %}
   {% endfor %}
 
