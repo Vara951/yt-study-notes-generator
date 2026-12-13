@@ -1,4 +1,4 @@
-"""LLM runner (Gemini -> Groq fallback), backoff, guardrail, chunked map-reduce and structurizer."""
+"""LLM calls and the three note-making steps: guardrail, chunk notes, final structuring."""
 from __future__ import annotations
 
 import json
@@ -30,7 +30,7 @@ from .schemas import ChunkNotes, FinalStudyNotes, RelevanceResult
 
 log = logging.getLogger(__name__)
 
-# on_progress(status, percent)
+# called with (status, percent)
 ProgressFn = Callable[[str, int], None]
 
 
@@ -42,21 +42,19 @@ class GuardrailRejection(ValueError):
     """Raised when a transcript is rejected (too short, not educational, unsupported language)."""
 
 
-# =========================================================
-# Chunker
-# =========================================================
+# Chunking
 
 def chunk_transcript(
     text: str,
     max_words: int = CHUNK_MAX_WORDS,
     overlap_words: int = CHUNK_OVERLAP_WORDS,
 ) -> list[str]:
-    """Split text into overlapping chunks on sentence boundaries (word-slice fallback)."""
+    """Split into overlapping chunks, breaking at sentence ends where possible."""
     words = text.split()
     if len(words) <= max_words:
         return [text.strip()]
 
-    # Split on . ! ? and the Hindi danda (।), or newlines
+    # sentence ends include the Hindi danda (।)
     raw_sentences = re.split(r"(?<=[.!?\u0964])\s+|\n+", text.strip())
 
     sentences: list[str] = []
@@ -65,7 +63,7 @@ def chunk_transcript(
         if len(seg_words) <= max_words:
             if seg_words:
                 sentences.append(seg)
-        else:  # unpunctuated giant segment
+        else:  # no punctuation, so cut by word count
             for i in range(0, len(seg_words), max_words):
                 sentences.append(" ".join(seg_words[i : i + max_words]))
 
@@ -89,13 +87,11 @@ def chunk_transcript(
     return chunks
 
 
-# =========================================================
-# LLM runner
-# =========================================================
+# Model calls
 
 @lru_cache(maxsize=1)
 def _gemini_client():
-    from google import genai  # lazy so tests / imports don't need a key
+    from google import genai  # imported here so the module loads without a key
 
     api_key = env("GEMINI_API_KEY")
     if not api_key:
@@ -104,7 +100,7 @@ def _gemini_client():
 
 
 def _call_with_backoff(fn, max_retries: int = 3, base_delay: float = 4.0):
-    """Retry transient 429/503/timeouts with exponential backoff + jitter."""
+    """Retry rate limits and timeouts, waiting longer each time."""
     for attempt in range(max_retries):
         try:
             return fn()
@@ -160,7 +156,7 @@ def run_agent(
     groq_model: str = GROQ_STRONG_MODEL,
     temperature: float = 0.2,
 ):
-    """Gemini with backoff first; fall back to Groq on failure."""
+    """Try Gemini first, then Groq."""
     try:
         return _call_with_backoff(lambda: _call_gemini(prompt, schema, gemini_model, temperature))
     except Exception as gemini_err:  # noqa: BLE001
@@ -168,9 +164,7 @@ def run_agent(
         return _call_with_backoff(lambda: _call_groq(prompt, schema, groq_model, temperature))
 
 
-# =========================================================
-# Language rule shared by every prompt
-# =========================================================
+# Added to prompts so output is always English
 
 ENGLISH_ONLY_RULE = (
     "LANGUAGE RULE: The transcript may be in English, Hindi (Devanagari) or romanised Hindi/Hinglish. "
@@ -181,12 +175,10 @@ ENGLISH_ONLY_RULE = (
 )
 
 
-# =========================================================
-# Agent 1: guardrail
-# =========================================================
+# Guardrail
 
 def guardrail_agent(transcript: str) -> str:
-    """Reject short / junk / non-educational / unsupported-language transcripts. Returns 'english' or 'hindi'."""
+    """Return 'english' or 'hindi', or raise if the video is not usable."""
     words = transcript.split()
     if len(words) < 120:
         raise GuardrailRejection(f"Transcript too short ({len(words)} words); nothing to build notes from.")
@@ -210,9 +202,7 @@ def guardrail_agent(transcript: str) -> str:
     return result.language
 
 
-# =========================================================
-# Agent 2: chunked map stage
-# =========================================================
+# Per-chunk notes
 
 def deep_notes_agent(
     transcript: str,
@@ -220,7 +210,7 @@ def deep_notes_agent(
     language: str = "english",
     on_progress: ProgressFn = _noop,
 ) -> list[str]:
-    """Extract detailed English notes chunk-by-chunk with continuity and resumable checkpoints."""
+    """Take notes chunk by chunk, saving each one so a failed run can resume."""
     max_words = CHUNK_MAX_WORDS_HINDI if language == "hindi" else CHUNK_MAX_WORDS
     chunks = chunk_transcript(transcript, max_words=max_words)
     total = len(chunks)
@@ -231,7 +221,7 @@ def deep_notes_agent(
             cached = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             cached = {}
-        if cached.get("_meta", {}).get("total") != total:  # chunking changed -> stale
+        if cached.get("_meta", {}).get("total") != total:  # chunk count changed, old checkpoint is useless
             cached = {}
     cached["_meta"] = {"total": total}
 
@@ -280,7 +270,7 @@ def deep_notes_agent(
 def compress_raw_notes_if_needed(
     raw_sections: list[str], max_words: int = 12000, on_progress: ProgressFn = _noop
 ) -> str:
-    """Hierarchical reduce for very long videos."""
+    """Merge the notes first if they are too long (very long videos)."""
     joined = "\n\n".join(raw_sections)
     if len(joined.split()) <= max_words:
         return joined
@@ -304,9 +294,7 @@ def compress_raw_notes_if_needed(
     return "\n\n".join(consolidated)
 
 
-# =========================================================
-# Agent 3: structurizer
-# =========================================================
+# Final structuring
 
 STRUCTURIZER_PROMPT = """You are an experienced expert and a gifted teacher in the exact field of the source material below. First work out what that field is, then write as someone who has practised and taught it for years.
 
@@ -340,15 +328,25 @@ Turn the source material (notes taken from a video) into study notes for a PDF. 
 - If a word or number in the source looks garbled and you cannot be sure of it, do not guess.
 - Accuracy matters more than length. No padding, no hype, no slang, no clichés such as "game-changer", "supercharged" or "magic".
 
-# 5. STRUCTURE (return valid JSON matching the schema)
+# 5. TELL IT AS ONE CONNECTED STORY
+- Before writing, plan the path: the starting problem or basic idea, then what builds on it, then what builds on that. Order the sections along this path, even if the video jumped around.
+- Every idea must be introduced before it is used. Never mention something as if the reader already knows it.
+- Each section `intro` starts from where the previous section ended and says why this topic comes next. The first one starts from the basics.
+- Inside a section, `key_points` follow one another in order (this happens, which causes that, so we then do this). They are not a random list of facts. Link them with words such as "because", "so", "next" and "however".
+- `bridge` closes the section and raises the question that the next section answers.
+- Vary the wording of these links so they do not sound repetitive.
+
+# 6. STRUCTURE (return valid JSON matching the schema)
 - `title`, `subtitle`, `footer_title`: short, accurate and grammatical.
-- `quick_recap_points`: 5-8 points that together let the reader revise the whole video in about two minutes. Each is one or two simple sentences giving the actual takeaway, not just the topic name.
-- `detailed_sections`: the full explanation, in a logical learning order, with basics before advanced ideas. `intro` explains the idea simply. `key_points` carry the depth: clear bold labels, each followed by a proper explanation. Most of the content belongs in `intro` and `key_points`.
+- `quick_recap_points`: 5-8 points, in the same order as the story, that let the reader revise the whole video in about two minutes. Each gives the actual takeaway, not just the topic name.
+- `detailed_sections`: the full explanation. On the page each section reads in this order: intro, key_points, analogy, then any table, flow, formula or code, then bridge. Most of the content belongs in `intro` and `key_points`.
 - `interview_questions`: 8-12 questions that test real understanding (why, how, difference between, what would happen if, apply it to a situation). Order them from easy to harder. Answers are simple, complete and based on what the notes explain.
 - `interview_section_title`: a heading that suits the subject (for example "Test Your Understanding").
 
-# 6. OPTIONAL VISUALS: the default is null
-Add one only if it is clearly easier to understand than plain text. Many sections, and some whole videos, need none. Never add one just to make the notes look rich.
+# 7. OPTIONAL VISUALS: the default is null
+A visual only supports what the text has already explained. It never introduces a new idea.
+Add one only if it is clearly easier to understand than plain text. Many sections, and some whole videos, need none.
+Whenever you add one, you must also write its lead-in (`table_intro`, `flow_intro`, `formula_intro` or `code_intro`), saying what it shows and why the reader should look at it.
 - `comparison_table`: only for two or more things compared on two or more points. Every row must have exactly as many cells as there are headers.
 - `pipeline_flow`: only for a real sequence of three or more steps where the order matters. A plain list of items is not a flow. Use plain labels, without tags like [INPUT] or [OUTPUT].
 - `analogy`: only for a genuinely difficult idea.
@@ -357,6 +355,8 @@ Add one only if it is clearly easier to understand than plain text. Many section
 
 # FINAL CHECK (do this silently before answering)
 - Is everything in the source covered?
+- Reading only the text from start to end, does it flow as one story with no sudden jumps?
+- Does every table, flow, formula and code sample have a lead-in and follow its explanation?
 - Would a beginner understand each explanation on first reading?
 - Is every sentence grammatically correct?
 - Is anything invented or unrelated? Remove it.
