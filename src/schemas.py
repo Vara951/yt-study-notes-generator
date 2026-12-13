@@ -48,31 +48,54 @@ class PipelineFlow(BaseModel):
 
 
 class DetailedSection(BaseModel):
+    # fields are in reading order, the model fills them in this order
     heading: str = Field(description="Section title without leading number (template adds 1., 2., etc.)")
-    intro: str = Field(description="Simple, intuitive opening explanation of the concept")
-    comparison_table: ComparisonTable | None = Field(
-        default=None,
-        description="Include only when contrasting two or more related concepts, models, strategies, or approaches",
+    intro: str = Field(
+        description="Opening paragraph: connect to the previous section, then say simply what this idea is and why it comes now"
     )
-    pipeline_flow: PipelineFlow | None = Field(
-        default=None,
-        description="Include only when explaining a step-by-step process, workflow, lifecycle, or system architecture",
+    key_points: list[LabeledPoint] = Field(
+        default_factory=list,
+        description="The main explanation, in step-by-step order, each point following from the one before",
     )
     analogy: LabeledPoint | None = Field(
         default=None,
-        description="Optional practical analogy or realistic example to clarify a tricky concept",
+        description="Optional practical analogy or realistic example for the idea just explained",
+    )
+    table_intro: str | None = Field(
+        default=None,
+        description="Required when comparison_table is present: 1-2 sentences saying what the table compares and what to notice",
+    )
+    comparison_table: ComparisonTable | None = Field(
+        default=None,
+        description="Include only when contrasting things already explained above",
+    )
+    flow_intro: str | None = Field(
+        default=None,
+        description="Required when pipeline_flow is present: 1-2 sentences saying which process the flow shows and how to read it",
+    )
+    pipeline_flow: PipelineFlow | None = Field(
+        default=None,
+        description="Include only for a real step-by-step process already explained above",
+    )
+    formula_intro: str | None = Field(
+        default=None,
+        description="Required when formula is present: one sentence saying what it calculates",
     )
     formula: str | None = Field(
         default=None,
         description="Optional equation/formula in clean Unicode math (√, ², ᵀ, ·, →, ≈) with variable explanation. Never use raw LaTeX $ symbols.",
     )
+    code_intro: str | None = Field(
+        default=None,
+        description="Required when code_example is present: one sentence saying what the code does",
+    )
     code_example: str | None = Field(
         default=None,
         description="Optional short, valid, runnable code snippet ONLY when the video discusses programming or implementation",
     )
-    key_points: list[LabeledPoint] = Field(
-        default_factory=list,
-        description="Detailed breakdown points with bold lead-ins covering mechanisms, principles, trade-offs, and nuances",
+    bridge: str | None = Field(
+        default=None,
+        description="1-2 sentences that wrap up this section and lead naturally into the next one. Null for the last section.",
     )
 
 
