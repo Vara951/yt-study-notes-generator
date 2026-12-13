@@ -97,9 +97,9 @@ st.markdown('<div class="hero-badge">AI-POWERED LEARNING ASSISTANT</div>', unsaf
 st.markdown('<h1 class="hero-title">Study Notes Generator</h1>', unsafe_allow_html=True)
 st.markdown(
     '<p class="hero-sub">'
-    "Focus on learning, this tool handle the note-taking. Paste any YouTube lecture to get "
+    "Focus on learning, this tool handles the note-taking. Paste any YouTube lecture to get "
     "clean, structured notes for quick revision, clearer understanding, and targeted questions "
-    "to test your knowledge. For now the limit for smooth response is up to 3hrs"
+    "to test your knowledge. For now, the limit for smooth responses is up to 3hrs"
     "</p>",
     unsafe_allow_html=True,
 )
