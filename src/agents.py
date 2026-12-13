@@ -1,4 +1,4 @@
-"""LLM calls and the three note-making steps: guardrail, chunk notes, final structuring."""
+"""LLM runner (Gemini -> Groq fallback), backoff, guardrail, chunked map-reduce and structurizer."""
 from __future__ import annotations
 
 import json
@@ -30,7 +30,7 @@ from .schemas import ChunkNotes, FinalStudyNotes, RelevanceResult
 
 log = logging.getLogger(__name__)
 
-# called with (status, percent)
+# on_progress(status, percent)
 ProgressFn = Callable[[str, int], None]
 
 
@@ -42,19 +42,21 @@ class GuardrailRejection(ValueError):
     """Raised when a transcript is rejected (too short, not educational, unsupported language)."""
 
 
-# Chunking
+# =========================================================
+# Chunker
+# =========================================================
 
 def chunk_transcript(
     text: str,
     max_words: int = CHUNK_MAX_WORDS,
     overlap_words: int = CHUNK_OVERLAP_WORDS,
 ) -> list[str]:
-    """Split into overlapping chunks, breaking at sentence ends where possible."""
+    """Split text into overlapping chunks on sentence boundaries (word-slice fallback)."""
     words = text.split()
     if len(words) <= max_words:
         return [text.strip()]
 
-    # sentence ends include the Hindi danda (।)
+    # Split on . ! ? and the Hindi danda (।), or newlines
     raw_sentences = re.split(r"(?<=[.!?\u0964])\s+|\n+", text.strip())
 
     sentences: list[str] = []
@@ -63,7 +65,7 @@ def chunk_transcript(
         if len(seg_words) <= max_words:
             if seg_words:
                 sentences.append(seg)
-        else:  # no punctuation, so cut by word count
+        else:  # unpunctuated giant segment
             for i in range(0, len(seg_words), max_words):
                 sentences.append(" ".join(seg_words[i : i + max_words]))
 
@@ -87,11 +89,13 @@ def chunk_transcript(
     return chunks
 
 
-# Model calls
+# =========================================================
+# LLM runner
+# =========================================================
 
 @lru_cache(maxsize=1)
 def _gemini_client():
-    from google import genai  # imported here so the module loads without a key
+    from google import genai  # lazy so tests / imports don't need a key
 
     api_key = env("GEMINI_API_KEY")
     if not api_key:
@@ -100,7 +104,7 @@ def _gemini_client():
 
 
 def _call_with_backoff(fn, max_retries: int = 3, base_delay: float = 4.0):
-    """Retry rate limits and timeouts, waiting longer each time."""
+    """Retry transient 429/503/timeouts with exponential backoff + jitter."""
     for attempt in range(max_retries):
         try:
             return fn()
@@ -156,7 +160,7 @@ def run_agent(
     groq_model: str = GROQ_STRONG_MODEL,
     temperature: float = 0.2,
 ):
-    """Try Gemini first, then Groq."""
+    """Gemini with backoff first; fall back to Groq on failure."""
     try:
         return _call_with_backoff(lambda: _call_gemini(prompt, schema, gemini_model, temperature))
     except Exception as gemini_err:  # noqa: BLE001
@@ -164,20 +168,25 @@ def run_agent(
         return _call_with_backoff(lambda: _call_groq(prompt, schema, groq_model, temperature))
 
 
-# Added to prompts so output is always English
+# =========================================================
+# Language rule shared by every prompt
+# =========================================================
 
 ENGLISH_ONLY_RULE = (
     "LANGUAGE RULE: The transcript may be in English, Hindi (Devanagari) or romanised Hindi/Hinglish. "
-    "ALWAYS write your output in clear, plain English only. If the source is Hindi, translate the meaning "
-    "faithfully (do not transliterate sentences). Keep standard technical terms, product names, code and "
-    "formulas in their usual English form."
+    "ALWAYS write your output in clear, plain, grammatically correct English only. If the source is Hindi, "
+    "translate the meaning faithfully and rebuild each sentence the natural English way (never translate word "
+    "for word or transliterate). Keep standard technical terms, product names, code and formulas in their "
+    "usual English form."
 )
 
 
-# Guardrail
+# =========================================================
+# Agent 1: guardrail
+# =========================================================
 
 def guardrail_agent(transcript: str) -> str:
-    """Return 'english' or 'hindi', or raise if the video is not usable."""
+    """Reject short / junk / non-educational / unsupported-language transcripts. Returns 'english' or 'hindi'."""
     words = transcript.split()
     if len(words) < 120:
         raise GuardrailRejection(f"Transcript too short ({len(words)} words); nothing to build notes from.")
@@ -201,7 +210,9 @@ def guardrail_agent(transcript: str) -> str:
     return result.language
 
 
-# Per-chunk notes
+# =========================================================
+# Agent 2: chunked map stage
+# =========================================================
 
 def deep_notes_agent(
     transcript: str,
@@ -209,7 +220,7 @@ def deep_notes_agent(
     language: str = "english",
     on_progress: ProgressFn = _noop,
 ) -> list[str]:
-    """Take notes chunk by chunk, saving each one so a failed run can resume."""
+    """Extract detailed English notes chunk-by-chunk with continuity and resumable checkpoints."""
     max_words = CHUNK_MAX_WORDS_HINDI if language == "hindi" else CHUNK_MAX_WORDS
     chunks = chunk_transcript(transcript, max_words=max_words)
     total = len(chunks)
@@ -220,7 +231,7 @@ def deep_notes_agent(
             cached = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             cached = {}
-        if cached.get("_meta", {}).get("total") != total:  # chunk count changed, old checkpoint is useless
+        if cached.get("_meta", {}).get("total") != total:  # chunking changed -> stale
             cached = {}
     cached["_meta"] = {"total": total}
 
@@ -236,14 +247,19 @@ def deep_notes_agent(
         else:
             log.info("[CHUNK %d/%d] extracting (%d words)", idx, total, len(chunk.split()))
             prompt = (
-                "You are a meticulous note-taker across all subjects (tech, business, finance, science, humanities). "
+                "You are an experienced expert in whatever field this video is about (first work out the field "
+                "from the transcript), and a careful note-taker. "
                 f"You are processing Part {idx} of {total} of a video transcript.\n"
                 f"{ENGLISH_ONLY_RULE}\n"
                 f"PREVIOUS CHUNK CONTEXT: {prev_context}\n\n"
-                "Extract all important concepts, frameworks, workflows, comparisons, examples, analogies, "
-                "formulas, code snippets (if any), trade-offs, and key nuances from THIS chunk.\n"
-                "Rules: Do NOT skip anything important. Stay strictly grounded in the transcript. "
-                "Do not invent facts or use slang.\n\n"
+                "Capture EVERYTHING the speaker teaches in THIS chunk: concepts, definitions, reasons, steps, "
+                "comparisons, examples, analogies, numbers, formulas, code, trade-offs, warnings and advice.\n"
+                "Rules:\n"
+                "- Write complete, correct sentences, not fragments. Each point must make sense on its own.\n"
+                "- Keep the speaker's reasoning (why and how), not only the names of topics.\n"
+                "- The transcript is spoken and may be auto-captioned. Remove filler, repetition, greetings and "
+                "promotions. Fix an obviously misheard word only when the context makes the correct word certain.\n"
+                "- Record only what is in this chunk. Do not add outside facts at this stage and do not use slang.\n\n"
                 f"TRANSCRIPT CHUNK {idx}/{total}:\n{chunk}"
             )
             chunk_notes = run_agent(
@@ -264,7 +280,7 @@ def deep_notes_agent(
 def compress_raw_notes_if_needed(
     raw_sections: list[str], max_words: int = 12000, on_progress: ProgressFn = _noop
 ) -> str:
-    """Merge the notes first if they are too long (very long videos)."""
+    """Hierarchical reduce for very long videos."""
     joined = "\n\n".join(raw_sections)
     if len(joined.split()) <= max_words:
         return joined
@@ -275,9 +291,10 @@ def compress_raw_notes_if_needed(
     consolidated: list[str] = []
     for idx, sub in enumerate(sub_chunks, start=1):
         prompt = (
-            "Consolidate and deduplicate these raw study notes while preserving EVERY important concept, "
-            "formula, comparison, workflow, code snippet, and trade-off. Remove only repetition and filler. "
-            "Output English only.\n\n"
+            "You are an expert in the subject of these study notes. Merge repeated points while preserving EVERY "
+            "important concept, reason, example, number, formula, comparison, workflow, code snippet and trade-off. "
+            "Remove only true repetition and filler; do not shorten explanations or add new facts. "
+            "Write complete, grammatically correct English sentences.\n\n"
             f"NOTES PART {idx}/{len(sub_chunks)}:\n{sub}"
         )
         res = run_agent(prompt, ChunkNotes, gemini_model=GEMINI_FAST_MODEL, groq_model=GROQ_STRONG_MODEL, temperature=0.1)
@@ -287,52 +304,63 @@ def compress_raw_notes_if_needed(
     return "\n\n".join(consolidated)
 
 
-# Final structuring
+# =========================================================
+# Agent 3: structurizer
+# =========================================================
 
-STRUCTURIZER_PROMPT = """You are an expert educator across all domains (technology, business, finance, science, humanities, and career skills), documentation writer, and interview preparation coach.
+STRUCTURIZER_PROMPT = """You are an experienced expert and a gifted teacher in the exact field of the source material below. First work out what that field is, then write as someone who has practised and taught it for years.
 
-Convert the provided raw notes / video transcript into comprehensive, accurate, well-structured reference notes suitable for PDF export.
+Turn the source material (notes taken from a video) into study notes for a PDF. The reader has watched the video and wants to (1) revise it quickly, (2) understand every part of it properly, and (3) test themselves.
 
-# 0. LANGUAGE
-- The source video may have been in English or Hindi. The output MUST be entirely in clear, plain English. Never output Devanagari or Hinglish sentences; keep only standard technical terms, names, code and formulas.
+# 0. LANGUAGE AND GRAMMAR
+- The video may have been in English or Hindi. Write entirely in clear, plain, grammatically correct English. Never output Devanagari or Hinglish sentences; keep only standard technical terms, names, code and formulas.
+- Write natural, complete sentences with correct articles (a, an, the), verb agreement, tenses and punctuation. Never copy broken spoken phrasing from the source.
+- This applies to every field, including headings, bullets, table cells and answers. Bullets may be short, but must still read correctly.
 
-# 1. PRIMARY RULE: STAY WITHIN THE VIDEO'S SCOPE
-- Cover all important concepts, frameworks, tools, methods, examples, workflows, and explanations discussed in the video.
-- Deduplicate overlapping points from chunked notes and merge related subtopics cleanly.
-- Do not introduce unrelated topics or expand the document into a broad textbook on the subject.
-- Do not omit important concepts that the speaker explains.
-- Maintain the speaker's original meaning and intent, reorganizing only to improve clarity and logical flow.
-- Do not turn a brief passing mention into an extensive section.
+# 1. EXPLAIN SIMPLY
+- Write for an intelligent beginner who is new to this subject. Simple words do not mean shallow content.
+- Use short sentences, one idea in each. Prefer everyday words to difficult ones.
+- Define every technical term or abbreviation in plain words the first time it appears.
+- For each concept, explain in this order where it applies: what it is (in one simple line), why it matters, how it works step by step, and an example.
+- Do not just name an idea. Explain it so the reader could teach it to someone else.
 
-# 2. USE RELEVANT DOMAIN KNOWLEDGE TO IMPROVE EXPLANATIONS
-Using established knowledge from the video's domain (technical, business, finance, science, etc.), you MAY:
-- Explain concepts in greater depth and clarify mechanisms, principles, or terminology mentioned briefly by the speaker.
-- Provide simple, realistic examples, practical analogies, or valid code snippets (ONLY when programming is discussed).
-- Explain mathematical, scientific, or financial formulas, define their variables, and include a brief numerical example when helpful.
+# 2. COVER THE WHOLE VIDEO
+- Include every concept, method, example, number, piece of advice and explanation in the source. Do not skip or compress away anything the speaker teaches.
+- Merge repeated points and arrange topics in a logical order, without changing the speaker's meaning.
+- Do not turn a passing mention into a long section.
 
-Every independent addition MUST be directly relevant to a concept taught in the video, factually accurate, and never claimed as explicitly demonstrated in the video if it was not.
+# 3. GO BEYOND THE VIDEO ONLY TO MAKE IT CLEARER
+- Use your own expert knowledge to fill gaps, explain the reasoning, add a simple example or analogy, or show a small worked calculation or code sample, whenever it helps the reader understand something the video covers.
+- Do not add unrelated topics.
+- Never present your own addition as something the speaker said.
 
-# 3. STRICT ACCURACY, ANTI-HALLUCINATION & TONE
-- Accuracy always outweighs length. Never pad content just to make the notes longer.
-- Never fabricate facts, statistics, benchmarks, dates, API behavior, commands, or formulas.
-- If the speaker makes a factually incorrect statement, provide the correct explanation gently without misrepresenting what was said.
-- Tone: Clear, professional, plain English. Explain complex ideas step by step so the reader can understand and re-explain them confidently.
-- Strictly avoid slang, hype buzzwords, and clichés (never use phrases like "on steroids", "game-changer", "supercharged", or "magic").
+# 4. ACCURACY
+- Never invent facts, statistics, dates, names, quotes, commands, formulas or product behaviour. If you are not sure, leave it out.
+- If the speaker says something factually wrong, state the correct point politely and clearly.
+- If a word or number in the source looks garbled and you cannot be sure of it, do not guess.
+- Accuracy matters more than length. No padding, no hype, no slang, no clichés such as "game-changer", "supercharged" or "magic".
 
-# 4. STRUCTURE & SCHEMA MAPPING
-Return valid JSON matching the exact schema:
-- `title`, `subtitle`, `footer_title`: Clean guide metadata matching the video's subject.
-- `quick_recap_points`: 5-8 crisp, standalone high-yield points for quick pre-interview or pre-exam revision.
-- `detailed_sections`: Logically ordered sections covering what each concept is, why it matters, how it works, practical application, advantages/limitations, and key trade-offs. Populate optional fields inside each section ONLY when genuinely useful (otherwise return null):
-  - `comparison_table`: Only when comparing multiple related concepts, strategies, or approaches.
-  - `pipeline_flow`: Only when explaining an end-to-end process, lifecycle, workflow, or architecture.
-  - `analogy`: Prefer realistic domain examples or simple, accurate analogies.
-  - `formula`: Use clean Unicode math (√, ², ᵀ, ·, →, ≈) and NEVER raw LaTeX dollar signs ($). Explain variables clearly.
-  - `code_example`: ONLY when programming/implementation is relevant; must use valid syntax.
-  - `key_points`: Detailed bold-labeled bullets covering all important mechanics and nuances without repetition.
-- `interview_section_title` & `interview_questions`: 8-12 relevant interview or conceptual Q&As focused on core ideas, how/why things work, differences, trade-offs, and real-world applications from the video.
+# 5. STRUCTURE (return valid JSON matching the schema)
+- `title`, `subtitle`, `footer_title`: short, accurate and grammatical.
+- `quick_recap_points`: 5-8 points that together let the reader revise the whole video in about two minutes. Each is one or two simple sentences giving the actual takeaway, not just the topic name.
+- `detailed_sections`: the full explanation, in a logical learning order, with basics before advanced ideas. `intro` explains the idea simply. `key_points` carry the depth: clear bold labels, each followed by a proper explanation. Most of the content belongs in `intro` and `key_points`.
+- `interview_questions`: 8-12 questions that test real understanding (why, how, difference between, what would happen if, apply it to a situation). Order them from easy to harder. Answers are simple, complete and based on what the notes explain.
+- `interview_section_title`: a heading that suits the subject (for example "Test Your Understanding").
 
-Before finalizing, silently verify that every important concept from the video is covered accurately, no unrelated topics or fabricated facts exist, and no slang or LaTeX $ symbols appear.
+# 6. OPTIONAL VISUALS: the default is null
+Add one only if it is clearly easier to understand than plain text. Many sections, and some whole videos, need none. Never add one just to make the notes look rich.
+- `comparison_table`: only for two or more things compared on two or more points. Every row must have exactly as many cells as there are headers.
+- `pipeline_flow`: only for a real sequence of three or more steps where the order matters. A plain list of items is not a flow. Use plain labels, without tags like [INPUT] or [OUTPUT].
+- `analogy`: only for a genuinely difficult idea.
+- `formula`: only when a real formula is relevant. Use Unicode math (√, ², ᵀ, ·, →, ≈), never LaTeX $ signs, and explain each symbol.
+- `code_example`: only when the video is about programming. The code must be valid.
+
+# FINAL CHECK (do this silently before answering)
+- Is everything in the source covered?
+- Would a beginner understand each explanation on first reading?
+- Is every sentence grammatically correct?
+- Is anything invented or unrelated? Remove it.
+- Is any table or flow unnecessary? Set it to null.
 
 # SOURCE MATERIAL
 {joined}
