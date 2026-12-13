@@ -1,14 +1,11 @@
 """Study Notes Generator web page.
-
-Run locally:
-    uv run streamlit run ui/streamlit_app.py
 """
 
 from pathlib import Path
 import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # lets `import src` work
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -118,25 +115,29 @@ if missing:
 
 # Input screen
 if st.session_state["result"] is None:
-  url = st.text_input(
-      "YouTube URL",
-      key="url_input",
-      placeholder="https://www.youtube.com/watch?v=...",
-  )
-
-  with st.expander("Advanced options"):
-    rerun = st.checkbox(
-        "Re-run AI steps (regenerates notes & PDF while keeping the saved transcript)"
+  with st.form("notes_form", border=False):
+    url = st.text_input(
+        "YouTube URL",
+        key="url_input",
+        placeholder="https://www.youtube.com/watch?v=...",
     )
 
-  generate_clicked = st.button(
-      "Generate Study Notes",
-      type="primary",
-      use_container_width=True,
-      disabled=not url.strip(),
-  )
+    with st.expander("Advanced options"):
+      rerun = st.checkbox(
+          "Re-run AI steps (regenerates notes & PDF while keeping the saved transcript)"
+      )
+
+    generate_clicked = st.form_submit_button(
+        "Generate Study Notes",
+        type="primary",
+        use_container_width=True,
+    )
 
   if generate_clicked:
+    if not url.strip():
+      st.warning("Please paste a YouTube URL first.")
+      st.stop()
+
     try:
       video_id = get_video_id(url)
     except ValueError as exc:
